@@ -13,7 +13,7 @@ from rules_monorepo_ci.test_discovery import test_queries
 
 LABEL_PART = re.compile(r"^[A-Za-z0-9_./+\-]+$")
 RESULT_LABEL = re.compile(r"^//[^\s:]*:[^\s:]+$")
-GROUPS = ("ordinary_tests", "docker_tests", "clippy_targets", "oci_tarballs")
+GROUPS = ("ordinary_tests", "docker_tests", "clippy_targets", "oci_tarballs", "build_check_targets")
 
 
 def selection_roots(config: dict, exclusions: dict[str, str]) -> dict[str, tuple[str, str]]:
@@ -23,6 +23,13 @@ def selection_roots(config: dict, exclusions: dict[str, str]) -> dict[str, tuple
         roots["clippy_targets"] = (root, f"labels(deps, {root})")
     if root := config.get("oci_root"):
         roots["oci_tarballs"] = (root, f"labels(srcs, {root})")
+    if build_roots := config.get("build_check_roots"):
+        union = " union ".join(build_roots)
+        srcs = " union ".join(f"labels(srcs, {root})" for root in build_roots)
+        roots["build_check_targets"] = (
+            f"({union})" if len(build_roots) > 1 else union,
+            f"({srcs})" if len(build_roots) > 1 else srcs,
+        )
     return roots
 
 
@@ -121,6 +128,17 @@ def _run_query(bazel: Path, repo_root: Path, expression: str) -> list[str]:
     return sorted(set(labels))
 
 
+def _matches_optional_coverage(relative: str, optional_coverage_paths: list[str] | tuple[str, ...]) -> bool:
+    parts = set(Path(relative).parts)
+    for raw in optional_coverage_paths:
+        pattern = raw.strip("/")
+        if not pattern:
+            continue
+        if pattern in parts or relative == pattern or relative.startswith(pattern + "/"):
+            return True
+    return False
+
+
 def select_targets(
     repo_root: Path,
     changed_files: list[str],
@@ -128,7 +146,9 @@ def select_targets(
     roots: dict[str, tuple[str, str]],
     always_checked_roots: list[str] = (),
     full_check_paths: list[str] = (),
+    optional_coverage_paths: list[str] = (),
     deleted_or_renamed: bool = False,
+    discovered: dict[str, list[str]] | None = None,
     query: Callable[[str], list[str]],
 ) -> dict[str, object]:
     if deleted_or_renamed:
@@ -138,6 +158,7 @@ def select_targets(
 
     source_labels: set[str] = set()
     optional_source_labels: dict[str, str] = {}
+    optional_coverage_labels: set[str] = set()
     rust_files: set[str] = set()
     rustfmt_packages: set[str] = set()
     for relative in changed_files:
@@ -154,6 +175,8 @@ def select_targets(
             optional_source_labels[label] = package
             continue
         source_labels.add(label)
+        if _matches_optional_coverage(relative, optional_coverage_paths):
+            optional_coverage_labels.add(label)
         if relative.endswith(".rs"):
             rust_files.add(relative)
             rustfmt_packages.add(package)
@@ -184,13 +207,40 @@ def select_targets(
             "oci_images": [],
         }
     labels = sorted(source_labels)
+    required_coverage_labels = source_labels - optional_coverage_labels
     try:
-        for key, (root, selected) in roots.items():
-            results[key] = query(_query_expression(root, selected, labels))
+        if discovered is not None:
+            changed = "set(" + " ".join(labels) + ")"
+            all_roots = " union ".join(
+                f"deps({root})" for root in [*(root for root, _ in roots.values()), *always_checked_roots]
+            )
+            affected = set(query(f"rdeps({all_roots}, {changed})"))
+            results["ordinary_tests"] = sorted(affected & set(discovered["ordinary"]))
+            results["docker_tests"] = sorted(affected & set(discovered["docker"]))
+            if "clippy_targets" in roots:
+                clippy_set = set(query(roots["clippy_targets"][1]))
+                results["clippy_targets"] = sorted(affected & clippy_set)
+            if "oci_tarballs" in roots:
+                oci_set = set(query(roots["oci_tarballs"][1]))
+                results["oci_tarballs"] = sorted(affected & oci_set)
+            if "build_check_targets" in roots:
+                build_check_set = set(query(roots["build_check_targets"][1]))
+                results["build_check_targets"] = sorted(affected & build_check_set)
+            covered = affected & source_labels
+        else:
+            for key, (root, selected) in roots.items():
+                results[key] = query(_query_expression(root, selected, labels))
+            covered = set(query(_source_coverage_expression(labels, roots, always_checked_roots)))
         results["oci_images"] = _oci_images(results["oci_tarballs"])
-        covered = set(query(_source_coverage_expression(labels, roots, always_checked_roots)))
-        if covered != source_labels:
+        if not required_coverage_labels.issubset(covered):
             return full_result("changed source is outside the selected CI graph")
+        if not covered:
+            return {
+                **results,
+                "docs_only": True,
+                **{key: [] for key in GROUPS},
+                "oci_images": [],
+            }
     except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return full_result("Bazel query failed")
 

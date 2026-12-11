@@ -295,5 +295,114 @@ class SelectPrTargetsTest(unittest.TestCase):
         )
         self.assertTrue(result["full"])
 
+    def test_optional_coverage_paths_skip_uncovered_files_but_keep_covered_targets(self) -> None:
+        overlay = self.root / "apps/service/kubernetes/overlays/mainnet/patch.yaml"
+        overlay.parent.mkdir(parents=True)
+        overlay.write_text("replicas: 2\n")
+        obs = self.root / "observability/alerting/service.yaml"
+        obs.parent.mkdir(parents=True)
+        obs.write_text("groups: []\n")
+
+        result = selector.select_targets(
+            self.root,
+            ["apps/service/kubernetes/overlays/mainnet/patch.yaml", "observability/alerting/service.yaml"],
+            roots=ROOTS,
+            always_checked_roots=CONFIG["always_test_targets"],
+            full_check_paths=CONFIG["full_check_paths"],
+            optional_coverage_paths=["kubernetes", "observability"],
+            query=lambda _: [],
+        )
+        self.assertFalse(result["full"])
+        self.assertTrue(result["docs_only"])
+        self.assertEqual(result["ordinary_tests"], [])
+
+        # Covered optional-coverage paths still select their dependent tests.
+        covered_label = "//apps/service:kubernetes/overlays/mainnet/patch.yaml"
+        result = selector.select_targets(
+            self.root,
+            ["apps/service/kubernetes/overlays/mainnet/patch.yaml"],
+            roots=ROOTS,
+            always_checked_roots=CONFIG["always_test_targets"],
+            full_check_paths=CONFIG["full_check_paths"],
+            optional_coverage_paths=["kubernetes"],
+            discovered={"ordinary": ["//apps/service:config_test"], "docker": []},
+            query=lambda expr: [covered_label, "//apps/service:config_test"] if expr.startswith("rdeps(") else [],
+        )
+        self.assertFalse(result["full"])
+        self.assertFalse(result["docs_only"])
+        self.assertEqual(result["ordinary_tests"], ["//apps/service:config_test"])
+
+    def test_discovered_mode_uses_single_rdeps_query(self) -> None:
+        seen = []
+
+        def query(expression: str) -> list[str]:
+            seen.append(expression)
+            if expression == "labels(deps, //:all_clippy)":
+                return ["//apps/service:lib", "//apps/service:other"]
+            if expression == "labels(srcs, //:all_oci_images)":
+                return ["//apps/service:service_oci_tarball"]
+            if expression.startswith("rdeps("):
+                return [
+                    "//apps/service:src/types/info_request.rs",
+                    "//apps/service:lib_test",
+                    "//apps/service:lib",
+                    "//apps/service:service_oci_tarball",
+                ]
+            self.fail(f"unexpected query: {expression}")
+
+        result = selector.select_targets(
+            self.root,
+            [self.rust_path],
+            roots=ROOTS,
+            always_checked_roots=CONFIG["always_test_targets"],
+            full_check_paths=CONFIG["full_check_paths"],
+            discovered={"ordinary": ["//apps/service:lib_test", "//other:test"], "docker": []},
+            query=query,
+        )
+        self.assertFalse(result["full"])
+        self.assertFalse(result["docs_only"])
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(result["ordinary_tests"], ["//apps/service:lib_test"])
+        self.assertEqual(result["clippy_targets"], ["//apps/service:lib"])
+        self.assertEqual(result["oci_images"], ["//apps/service:service_oci_image"])
+
+    def test_build_check_roots_select_affected_targets_only(self) -> None:
+        web_roots = selector.selection_roots({**CONFIG, "build_check_roots": ["//:js_bundles", "//:js_checks"]}, {})
+        self.assertEqual(
+            web_roots["build_check_targets"],
+            ("(//:js_bundles union //:js_checks)", "(labels(srcs, //:js_bundles) union labels(srcs, //:js_checks))"),
+        )
+        js_file = self.root / "apps/web/index.ts"
+        js_file.parent.mkdir(parents=True)
+        (js_file.parent / "BUILD.bazel").touch()
+        js_file.write_text("export const x = 1;\n")
+
+        def query(expression: str) -> list[str]:
+            if expression == "labels(deps, //:all_clippy)":
+                return []
+            if expression == "labels(srcs, //:all_oci_images)":
+                return []
+            if expression == "(labels(srcs, //:js_bundles) union labels(srcs, //:js_checks))":
+                return ["//apps/web:bundle"]
+            if expression.startswith("rdeps("):
+                if "//apps/web:index.ts" in expression:
+                    return ["//apps/web:index.ts", "//apps/web:bundle"]
+                return ["//apps/service:src/types/info_request.rs", "//apps/service:lib_test"]
+            self.fail(f"unexpected query: {expression}")
+
+        js_result = selector.select_targets(
+            self.root, ["apps/web/index.ts"], roots=web_roots,
+            always_checked_roots=[], full_check_paths=CONFIG["full_check_paths"],
+            discovered={"ordinary": ["//apps/service:lib_test"], "docker": []}, query=query,
+        )
+        self.assertEqual(js_result["build_check_targets"], ["//apps/web:bundle"])
+
+        rust_result = selector.select_targets(
+            self.root, [self.rust_path], roots=web_roots,
+            always_checked_roots=[], full_check_paths=CONFIG["full_check_paths"],
+            discovered={"ordinary": ["//apps/service:lib_test"], "docker": []}, query=query,
+        )
+        self.assertEqual(rust_result["build_check_targets"], [])
+
 if __name__ == "__main__":
     unittest.main()

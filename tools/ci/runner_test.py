@@ -78,7 +78,10 @@ class RunnerTest(unittest.TestCase):
                 self.subject.checks(plan(full=full, ordinary_tests=ordinary,
                     rustfmt_packages=["//fresh:all"], clippy_targets=["//fresh:lib"]), ["--jobs=3"])
             commands = [call.args for call in run.call_args_list]
-            self.assertEqual(commands[:2], [("build", "@dependencies//:lints", "--nobuild", "--lockfile_mode=error"), ("run", "//:validate")])
+            if full:
+                self.assertEqual(commands[:2], [("run", "//:validate"), ("build", "@dependencies//:lints", "--nobuild", "--lockfile_mode=error")])
+            else:
+                self.assertEqual(commands[:1], [("run", "//:validate")])
             for label in ("//:frontend", "//:audit", *( ["//fresh:manual_test", "//:checks"] if full else ordinary)):
                 self.assertIn(label, commands[-1])
             self.assertEqual(commands[-1][-1], "--jobs=3")
@@ -86,12 +89,54 @@ class RunnerTest(unittest.TestCase):
                 self.assertIn(("run", "@rules_rust//tools/rustfmt:target_aware_rustfmt", "--", "//fresh:all", "--", "--check"), commands)
                 self.assertTrue(any("//fresh:lib" in command and "--output_groups=clippy_checks" in command for command in commands))
 
+    def test_combined_clippy_wrappers_rustfmt_and_full_only_checks(self):
+        cfg = {
+            **CONFIG,
+            "full_only_check_targets": ["//:policy"],
+            "clippy_wrapper_prefix": "//:_clippy_",
+            "oci_download_outputs": "minimal",
+        }
+        subject = runner.Runner(Path("/workspace"), "./bazel", cfg)
+        with patch.object(subject, "run") as run:
+            subject.checks(
+                plan(full=False, ordinary_tests=["//fresh:test"], build_check_targets=["//web:bundle"], rustfmt_packages=["//fresh:all"], clippy_targets=["//fresh:lib"]),
+                ["--jobs=3"],
+            )
+        commands = [call.args for call in run.call_args_list]
+        self.assertEqual(commands[0], ("run", "//:validate"))
+        self.assertEqual(len(commands), 2)
+        test_cmd = commands[1]
+        self.assertIn("//web:bundle", test_cmd)
+        self.assertIn("//:_clippy_fresh_lib", test_cmd)
+        self.assertIn("//fresh:lib", test_cmd)
+        self.assertIn("//fresh:test", test_cmd)
+        self.assertIn("--aspects=@rules_rust//rust:defs.bzl%rustfmt_aspect", test_cmd)
+        self.assertIn("--output_groups=+rustfmt_checks", test_cmd)
+        self.assertEqual(test_cmd[-1], "--jobs=3")
+
+        with patch.object(subject, "run") as run, patch.object(
+            subject, "discover", return_value={"ordinary": ["//fresh:test"], "docker": []}
+        ):
+            subject.checks(plan(full=True), [])
+        full_commands = [call.args for call in run.call_args_list]
+        self.assertEqual(full_commands[:3], [
+            ("run", "//:validate"),
+            ("build", "@dependencies//:lints", "--nobuild", "--lockfile_mode=error"),
+            ("run", "//:policy"),
+        ])
+
+        with patch.object(subject, "run") as run:
+            subject.images(plan(full=False, oci_images=["//fresh:app_oci_image"]), [])
+        self.assertIn("--remote-download-outputs", run.call_args.args)
+        self.assertIn("minimal", run.call_args.args)
+
     def test_direct_execution_uses_consumer_wrapper_and_propagates_failure(self):
         with patch.object(runner.subprocess, "run", side_effect=subprocess.CalledProcessError(7, "bazel")) as run:
             with self.assertRaises(subprocess.CalledProcessError):
-                self.subject.run("test", "//fresh:test")
+                self.subject.run("test", "//fresh:test", env={"TEST_RUNTIME": "example"})
         self.assertEqual(run.call_args.args[0], ["/workspace/bazel", "test", "//fresh:test"])
         self.assertEqual(run.call_args.kwargs["env"]["BAZEL_REAL"], "/workspace/bazel")
+        self.assertEqual(run.call_args.kwargs["env"]["TEST_RUNTIME"], "example")
         self.assertEqual(run.call_args.kwargs["cwd"], Path("/workspace"))
         with patch.object(self.subject, "run", side_effect=subprocess.CalledProcessError(7, "bazel")) as run, patch.object(
             self.subject, "discover", return_value={"ordinary": [], "docker": []}
@@ -111,9 +156,38 @@ class RunnerTest(unittest.TestCase):
             else:
                 args = run.call_args.args
                 self.assertEqual(args[:2], ("test", "//other:docker_test" if full else tests[0]))
-                self.assertIn("--test_env=COMPONENT_TEST_DOCKER_RUNTIME=28/linux/x86_64", args)
+                self.assertFalse(any(arg.startswith("--test_env=") for arg in args))
+                self.assertEqual(run.call_args.kwargs["env"], {"COMPONENT_TEST_DOCKER_RUNTIME": "28/linux/x86_64"})
                 self.assertIn("--local_test_jobs=2", args)
                 self.assertEqual(args[-1], "--local_test_jobs=1")
+
+    def test_combined_checks_run_selected_docker_tests_once(self):
+        for full, include, selected in (
+            (True, False, ["//selected:docker_test"]),
+            (True, True, []),
+            (False, True, ["//selected:docker_test"]),
+            (False, True, []),
+            (False, False, ["//selected:docker_test"]),
+        ):
+            with self.subTest(full=full, include=include, selected=selected), patch.object(self.subject, "run") as run, patch.object(
+                self.subject, "discover", return_value={"ordinary": ["//all:unit_test"], "docker": ["//all:docker_test"]}
+            ), patch.object(runner.subprocess, "check_output", return_value="28/linux/arm64\n") as docker:
+                self.subject.checks(plan(full=full, ordinary_tests=["//selected:unit_test"], docker_tests=selected),
+                    ["--jobs=3"], with_components=include)
+            calls = [call for call in run.call_args_list if call.args[0] == "test"]
+            self.assertEqual(len(calls), 1)
+            command = calls[0]
+            expected = (["//all:docker_test"] if full else selected) if include else []
+            self.assertEqual([arg for arg in command.args if arg.endswith(":docker_test")], expected)
+            self.assertIn("//all:unit_test" if full else "//selected:unit_test", command.args)
+            self.assertEqual(command.args[-1], "--jobs=3")
+            if expected:
+                docker.assert_called_once()
+                self.assertIn("--local_test_jobs=2", command.args)
+                self.assertEqual(command.kwargs["env"], {"COMPONENT_TEST_DOCKER_RUNTIME": "28/linux/arm64"})
+            else:
+                docker.assert_not_called()
+                self.assertEqual(command.kwargs["env"], {})
 
     def test_oci_selection_keeps_scope_concurrency_and_does_not_push(self):
         for full, images in ((False, []), (False, ["//fresh:app_oci_image"]), (True, [])):
@@ -145,6 +219,9 @@ class RunnerTest(unittest.TestCase):
                 self.assertEqual(runner.main([*args, "checks", "--full", "--", "--jobs=3"]), 0)
                 self.assertTrue(execute.call_args.args[0]["full"])
                 self.assertEqual(execute.call_args.args[1], ["--jobs=3"])
+            with patch.dict(os.environ, PLAN_JSON=json.dumps(plan())), patch.object(runner.Runner, "checks") as execute:
+                self.assertEqual(runner.main([*args, "checks", "--with-components"]), 0)
+                self.assertTrue(execute.call_args.kwargs["with_components"])
             with patch.dict(os.environ, PLAN_JSON="invalid"), redirect_stderr(io.StringIO()) as output:
                 self.assertEqual(runner.main([*args, "checks"]), 1)
             self.assertTrue(output.getvalue().startswith("CI failed:"))
