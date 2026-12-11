@@ -37,9 +37,9 @@ class Runner:
         self.config = config
         self.exclusions = workspace / config["exclusions"] if config["exclusions"] else None
 
-    def run(self, *args: str) -> None:
+    def run(self, *args: str, env: dict[str, str] | None = None) -> None:
         subprocess.run([self.bazel, *args], cwd=self.workspace, check=True,
-            env={**os.environ, "BAZEL_REAL": self.bazel})
+            env={**os.environ, "BAZEL_REAL": self.bazel, **(env or {})})
 
     def discover(self) -> dict[str, list[str]]:
         return test_discovery.discover(self.workspace, self.bazel, self.exclusions)
@@ -64,36 +64,41 @@ class Runner:
                     output.write(entry)
         print(encoded)
 
-    def checks(self, plan: dict, flags: list[str]) -> None:
+    def checks(self, plan: dict, flags: list[str], with_components: bool = False) -> None:
         tests = self.discover()
         if targets := self.config["lockfile_targets"]:
             self.run("build", *targets, "--nobuild", "--lockfile_mode=error")
         for target in self.config["check_targets"]:
             self.run("run", target)
+        docker = (tests["docker"] if plan["full"] else plan["docker_tests"]) if with_components else []
         if plan["full"]:
-            self.run("test", *tests["ordinary"], *self.config["build_targets"],
-                *self.config["always_test_targets"], *self.config["test_args"],
-                *self.config["full_check_args"], *flags)
+            self._test([*tests["ordinary"], *docker, *self.config["build_targets"],
+                *self.config["always_test_targets"]], [*self.config["full_check_args"], *flags], bool(docker))
             return
         if self.config["clippy_root"] and (packages := plan["rustfmt_packages"]):
             self.run("run", "@rules_rust//tools/rustfmt:target_aware_rustfmt", "--", *packages, "--", "--check")
         if targets := plan["clippy_targets"]:
             self.run("build", *targets, "--aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect",
                 "--output_groups=clippy_checks", *self.config["test_args"], *flags)
-        if targets := [*self.config["always_test_targets"], *plan["ordinary_tests"]]:
-            self.run("test", *targets, *self.config["test_args"], *flags)
+        if targets := [*self.config["always_test_targets"], *plan["ordinary_tests"], *docker]:
+            self._test(targets, flags, bool(docker))
 
     def components(self, plan: dict, flags: list[str]) -> None:
         tests = self.discover()["docker"] if plan["full"] else plan["docker_tests"]
         if not tests:
             print("No Docker tests selected.")
             return
-        runtime = subprocess.check_output(
-            ["docker", "info", "--format", "{{.ServerVersion}}/{{.OSType}}/{{.Architecture}}"],
-            cwd=self.workspace, text=True).strip()
-        self.run("test", *tests, *self.config["test_args"],
-            f"--local_test_jobs={self.config['docker_jobs']}", "--test_output=errors",
-            f"--test_env=COMPONENT_TEST_DOCKER_RUNTIME={runtime}", *flags)
+        self._test(tests, flags, docker=True)
+
+    def _test(self, targets: list[str], flags: list[str], docker: bool = False) -> None:
+        env = {}
+        if docker:
+            env["COMPONENT_TEST_DOCKER_RUNTIME"] = subprocess.check_output(
+                ["docker", "info", "--format", "{{.ServerVersion}}/{{.OSType}}/{{.Architecture}}"],
+                cwd=self.workspace, text=True).strip()
+            flags = [f"--local_test_jobs={self.config['docker_jobs']}", "--test_output=errors", *flags]
+        self.run("test", *targets, *self.config["test_args"], *flags, env=env)
+
 
     def images(self, plan: dict, flags: list[str]) -> None:
         if not self.config["oci_root"] or (not plan["full"] and not plan["oci_images"]):
@@ -111,6 +116,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workspace", type=Path, default=os.environ.get("BUILD_WORKSPACE_DIRECTORY", "."))
     parser.add_argument("--bazel", default="bazelisk")
     parser.add_argument("--full", action="store_true")
+    parser.add_argument("--with-components", action="store_true", help="Run selected Docker tests in the checks invocation.")
     parser.add_argument("--changed-file", action="append", default=[])
     parser.add_argument("--changed-files0", type=Path)
     parser.add_argument("--deleted-or-renamed", action="store_true")
@@ -135,7 +141,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             plan = json.loads(os.environ["PLAN_JSON"]) if "PLAN_JSON" in os.environ and not args.full else selection.full_result("full gate requested")
             if not plan["docs_only"]:
-                {"checks": runner.checks, "components": runner.components, "images": runner.images}[args.stage](plan, flags)
+                if args.stage == "checks":
+                    runner.checks(plan, flags, with_components=args.with_components)
+                else:
+                    {"components": runner.components, "images": runner.images}[args.stage](plan, flags)
     except subprocess.CalledProcessError as error:
         if error.stderr:
             print(error.stderr.strip().splitlines()[-1], file=sys.stderr)
