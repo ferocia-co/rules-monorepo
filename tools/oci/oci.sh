@@ -22,6 +22,8 @@ Options:
   --push-jobs N      Maximum concurrent push processes (default: 4); push-only.
   --compilation-mode MODE
                      Bazel compilation mode: fastbuild, dbg, or opt (default: opt).
+  --remote-download-outputs MODE
+                     Bazel --remote_download_outputs mode for build (all, toplevel, minimal).
   --dry-run          Query normally, but print operations instead of running.
   -h, --help         Show this help.
 EOF
@@ -68,6 +70,7 @@ bazel_jobs=""
 push_jobs=""
 push_jobs_set=0
 compilation_mode="opt"
+remote_download_outputs=""
 dry_run=0
 
 while [ "$#" -gt 0 ]; do
@@ -142,6 +145,15 @@ while [ "$#" -gt 0 ]; do
       case "$compilation_mode" in
         fastbuild|dbg|opt) ;;
         *) die "--compilation-mode must be one of fastbuild, dbg, or opt" ;;
+      esac
+      shift 2
+      ;;
+    --remote-download-outputs)
+      [ "$#" -ge 2 ] || die "--remote-download-outputs requires a value"
+      remote_download_outputs="$2"
+      case "$remote_download_outputs" in
+        all|toplevel|minimal) ;;
+        *) die "--remote-download-outputs must be one of all, toplevel, or minimal" ;;
       esac
       shift 2
       ;;
@@ -271,6 +283,9 @@ fi
 
 build_selected_targets() {
   set -- build "--compilation_mode=$compilation_mode" "--jobs=$bazel_jobs"
+  if [ -n "$remote_download_outputs" ]; then
+    set -- "$@" "--remote_download_outputs=$remote_download_outputs"
+  fi
   old_ifs=$IFS
   IFS='
 '

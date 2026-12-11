@@ -78,13 +78,57 @@ class RunnerTest(unittest.TestCase):
                 self.subject.checks(plan(full=full, ordinary_tests=ordinary,
                     rustfmt_packages=["//fresh:all"], clippy_targets=["//fresh:lib"]), ["--jobs=3"])
             commands = [call.args for call in run.call_args_list]
-            self.assertEqual(commands[:2], [("build", "@dependencies//:lints", "--nobuild", "--lockfile_mode=error"), ("run", "//:validate")])
+            if full:
+                self.assertEqual(commands[:2], [("run", "//:validate"), ("build", "@dependencies//:lints", "--nobuild", "--lockfile_mode=error")])
+            else:
+                self.assertEqual(commands[:1], [("run", "//:validate")])
             for label in ("//:frontend", "//:audit", *( ["//fresh:manual_test", "//:checks"] if full else ordinary)):
                 self.assertIn(label, commands[-1])
             self.assertEqual(commands[-1][-1], "--jobs=3")
             if not full:
                 self.assertIn(("run", "@rules_rust//tools/rustfmt:target_aware_rustfmt", "--", "//fresh:all", "--", "--check"), commands)
                 self.assertTrue(any("//fresh:lib" in command and "--output_groups=clippy_checks" in command for command in commands))
+
+    def test_combined_clippy_wrappers_rustfmt_and_full_only_checks(self):
+        cfg = {
+            **CONFIG,
+            "full_only_check_targets": ["//:policy"],
+            "clippy_wrapper_prefix": "//:_clippy_",
+            "oci_download_outputs": "minimal",
+        }
+        subject = runner.Runner(Path("/workspace"), "./bazel", cfg)
+        with patch.object(subject, "run") as run:
+            subject.checks(
+                plan(full=False, ordinary_tests=["//fresh:test"], build_check_targets=["//web:bundle"], rustfmt_packages=["//fresh:all"], clippy_targets=["//fresh:lib"]),
+                ["--jobs=3"],
+            )
+        commands = [call.args for call in run.call_args_list]
+        self.assertEqual(commands[0], ("run", "//:validate"))
+        self.assertEqual(len(commands), 2)
+        test_cmd = commands[1]
+        self.assertIn("//web:bundle", test_cmd)
+        self.assertIn("//:_clippy_fresh_lib", test_cmd)
+        self.assertIn("//fresh:lib", test_cmd)
+        self.assertIn("//fresh:test", test_cmd)
+        self.assertIn("--aspects=@rules_rust//rust:defs.bzl%rustfmt_aspect", test_cmd)
+        self.assertIn("--output_groups=+rustfmt_checks", test_cmd)
+        self.assertEqual(test_cmd[-1], "--jobs=3")
+
+        with patch.object(subject, "run") as run, patch.object(
+            subject, "discover", return_value={"ordinary": ["//fresh:test"], "docker": []}
+        ):
+            subject.checks(plan(full=True), [])
+        full_commands = [call.args for call in run.call_args_list]
+        self.assertEqual(full_commands[:3], [
+            ("run", "//:validate"),
+            ("build", "@dependencies//:lints", "--nobuild", "--lockfile_mode=error"),
+            ("run", "//:policy"),
+        ])
+
+        with patch.object(subject, "run") as run:
+            subject.images(plan(full=False, oci_images=["//fresh:app_oci_image"]), [])
+        self.assertIn("--remote-download-outputs", run.call_args.args)
+        self.assertIn("minimal", run.call_args.args)
 
     def test_direct_execution_uses_consumer_wrapper_and_propagates_failure(self):
         with patch.object(runner.subprocess, "run", side_effect=subprocess.CalledProcessError(7, "bazel")) as run:
